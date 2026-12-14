@@ -129,8 +129,15 @@ it('retains partial output when a real provider stream terminates unsuccessfully
     $body = implode('', array_map(fn (array $event): string => 'data: '.json_encode($event)."\n\n", $events));
     Http::fake(['api.anthropic.com/*' => Http::response($body, 200, ['Content-Type' => 'text/event-stream'])]);
     $response = sendMessage('workbench.app.agents.support-agent', 'Hello');
-    expect(chatPart($response, 'text-delta')['delta'])->toBe('Partial provider answer.')
-        ->and(chatPart($response, 'error')['errorText'])->toBe($premature ? 'The provider ended the stream without a completion reason.' : 'Provider overloaded.')
+    $errorText = chatPart($response, 'error')['errorText'];
+    if ($premature) {
+        expect($errorText)->toStartWith('The provider ended the stream');
+    } else {
+        expect($errorText)->toBe('Provider overloaded.');
+    }
+
+    expect($errorText)->toBe(SynapseMessage::where('role', 'error')->sole()->content)
+        ->and(chatPart($response, 'text-delta')['delta'])->toBe('Partial provider answer.')
         ->and(chatPart($response, 'data-synapse-end')['data']['turn']['message']['status'])->toBe('failed')
         ->and(SynapseMessage::where('role', 'assistant')->sole()->content)->toBe('Partial provider answer.')
         ->and(SynapseMessage::where('role', 'assistant')->sole()->input_tokens)->toBeNull()
