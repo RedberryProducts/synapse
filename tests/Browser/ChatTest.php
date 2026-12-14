@@ -286,6 +286,132 @@ it('cancels a retry still loading its attachment when a new conversation starts'
         ->and(SynapseMessage::query()->where('role', 'user')->count())->toBe(1);
 });
 
+it('cancels a retry still loading its attachment when switching saved conversations', function () {
+    Storage::fake('local');
+    fakeAgent(SupportAgent::class, fn (string $prompt) => str_contains($prompt, 'picture')
+        ? throw new RuntimeException('Provider unavailable.')
+        : 'Saved answer.');
+
+    $failed = test()->post('/synapse/api/chat/workbench.app.agents.support-agent/send', [
+        'message' => 'What is in this picture?',
+        'attachments' => [UploadedFile::fake()->image('sky.png')],
+    ]);
+    $failedId = chatConversationId($failed);
+    $otherId = chatConversationId(sendMessage('workbench.app.agents.support-agent', 'Check order 99'));
+
+    $page = visit("/synapse/playground/workbench.app.agents.support-agent?c={$failedId}");
+    $page->assertPresent('@error-card')->assertSeeIn('@sidebar-conversations', 'Check order 99');
+    $page->script(<<<'JS'
+        (() => {
+            const originalFetch = window.fetch;
+            window.fetch = (url, options) => {
+                if (!String(url).includes('/api/attachments/')) return originalFetch(url, options);
+                return new Promise((resolve) => setTimeout(resolve, 1000)).then(() => originalFetch(url, options));
+            };
+        })()
+    JS);
+
+    $page->click('[aria-label="Retry"]');
+    $page->click("a[href$=\"?c={$otherId}\"]");
+    $page->wait(2);
+
+    $page->assertSeeIn('@message-assistant', 'Saved answer.')
+        ->assertMissing('@error-card')
+        ->assertNoJavaScriptErrors();
+    expect($page->script('location.search'))->toBe("?c={$otherId}")
+        ->and(SynapseMessage::query()->where('conversation_id', $failedId)->where('role', 'user')->count())->toBe(1);
+});
+
+it('disables the composer while a retry is loading its attachment', function () {
+    Storage::fake('local');
+    fakeAgent(SupportAgent::class, fn () => throw new RuntimeException('Provider unavailable.'));
+    test()->post('/synapse/api/chat/workbench.app.agents.support-agent/send', [
+        'message' => 'What is in this picture?',
+        'attachments' => [UploadedFile::fake()->image('sky.png')],
+    ])->streamedContent();
+
+    $page = visit('/synapse/playground/workbench.app.agents.support-agent?c='.SynapseConversation::sole()->id);
+    $page->assertPresent('@error-card');
+    // Keep the attachment download open so the composer can be checked while it runs.
+    $page->script(<<<'JS'
+        (() => {
+            const originalFetch = window.fetch;
+            window.fetch = (url, options) => {
+                if (!String(url).includes('/api/attachments/')) return originalFetch(url, options);
+                return new Promise(() => {});
+            };
+        })()
+    JS);
+
+    $page->click('[aria-label="Retry"]');
+    $page->type('@composer-input', 'Draft message');
+
+    expect($page->script("document.querySelector('[aria-label=\"Send message\"]').disabled"))->toBeTrue();
+    $page->keys('@composer-input', 'Enter');
+    expect($page->script("document.querySelector('[data-testid=composer-input]').value"))->toBe('Draft message');
+    $page->assertNoJavaScriptErrors();
+});
+
+it('keeps an attachment download error next to the original message', function () {
+    Storage::fake('local');
+    fakeAgent(SupportAgent::class, fn (string $prompt) => str_contains($prompt, 'picture')
+        ? throw new RuntimeException('Provider unavailable.')
+        : 'Follow-up answer.');
+
+    $first = test()->post('/synapse/api/chat/workbench.app.agents.support-agent/send', [
+        'message' => 'What is in this picture?',
+        'attachments' => [UploadedFile::fake()->image('sky.png')],
+    ]);
+    $conversationId = chatConversationId($first);
+    sendMessage('workbench.app.agents.support-agent', 'Follow-up question', $conversationId);
+
+    $page = visit("/synapse/playground/workbench.app.agents.support-agent?c={$conversationId}");
+    $page->assertPresent('@error-card')->assertSeeIn('@message-assistant', 'Follow-up answer.');
+
+    // Fail the first attachment load, then let the retry from that error card succeed.
+    $page->script(<<<'JS'
+        (() => {
+            const originalFetch = window.fetch;
+            let attachmentCalls = 0;
+            window.fetch = (url, options) => {
+                if (String(url).includes('/api/attachments/')) {
+                    if (attachmentCalls++ === 0) {
+                        return Promise.resolve(new Response(null, { status: 500 }));
+                    }
+
+                    return originalFetch(url, options);
+                }
+
+                if (String(url).includes('/api/chat/')) {
+                    const body = options?.body instanceof FormData
+                        ? { message: options.body.get('message'), files: options.body.getAll('attachments[]').map((file) => file.name) }
+                        : JSON.parse(options?.body ?? '{}');
+                    window.retried = body;
+
+                    return Promise.resolve(new Response(
+                        'data: {"type":"text-delta","id":"one","delta":"Retried picture."}\n\ndata: {"type":"data-synapse-end","data":{}}\n\ndata: [DONE]\n\n',
+                        { headers: { 'Content-Type': 'text/event-stream' } },
+                    ));
+                }
+
+                return originalFetch(url, options);
+            };
+        })()
+    JS);
+
+    $page->click('[aria-label="Retry"]');
+    $page->assertCount('@error-card', 2)
+        ->assertSeeIn('[data-testid=error-card] >> nth=1', 'Could not load the attachment "sky.png" to retry (500).');
+
+    $page->click('[data-testid=error-card] >> nth=1 >> [aria-label="Retry"]');
+    $page->assertSeeIn('[data-testid=message-assistant] >> nth=1', 'Retried picture.')
+        ->assertNoJavaScriptErrors();
+    expect($page->script('window.retried'))->toBe([
+        'message' => 'What is in this picture?',
+        'files' => ['sky.png'],
+    ]);
+});
+
 it('explains a failure inline and keeps the playground usable', function () {
     fakeAgent(FlakyToolAgent::class, [
         fn () => throw new RuntimeException('Ledger service unavailable'),

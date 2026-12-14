@@ -67,6 +67,7 @@ export function useConversation(slug: string | undefined, conversationId: string
     // Load an existing thread when the URL names one (refresh, deep link).
     useEffect(() => {
         if (!conversationId) {
+            abort.current?.abort();
             setEntries([]);
             setApproval(null);
             setApprovalError(null);
@@ -82,6 +83,8 @@ export function useConversation(slug: string | undefined, conversationId: string
         if (loaded.current === conversationId) {
             return;
         }
+
+        abort.current?.abort();
 
         const controller = new AbortController();
         setLoading(true);
@@ -347,13 +350,14 @@ export function useConversation(slug: string | undefined, conversationId: string
             const user = entries.slice(0, Math.max(index, 0)).reverse()
                 .find((entry): entry is UserEntry => entry.kind === 'user');
 
-            if (!user || abort.current) {
+            if (!slug || !user || loading || sending || abort.current || approval) {
                 return;
             }
 
-            // Starting over or switching agents cancels the download instead of sending it to the new conv/agent.
+            // Starting over or switching agents/conversations cancels the download instead of sending to the new thread.
             const controller = new AbortController();
             abort.current = controller;
+            setSending(true);
 
             let files: File[];
             try {
@@ -363,20 +367,33 @@ export function useConversation(slug: string | undefined, conversationId: string
                     return;
                 }
 
-                setEntries((current) => [...current, {
-                    kind: 'error', id: `${errorId}-retry-${current.length}`,
-                    message: error instanceof Error ? error.message : 'Could not load the attachments to retry.',
-                    exceptionClass: null, stackTrace: null, responseStatus: null, responseBody: null, recoverable: false,
-                }]);
+                setEntries((current) => {
+                    const at = current.findIndex((entry) => entry.id === errorId);
+                    const entry: ChatEntry = {
+                        kind: 'error',
+                        id: `${errorId}-retry-${current.length}`,
+                        message: error instanceof Error ? error.message : 'Could not load the attachments to retry.',
+                        exceptionClass: null,
+                        stackTrace: null,
+                        responseStatus: null,
+                        responseBody: null,
+                        recoverable: false,
+                    };
+
+                    return at < 0
+                        ? [...current, entry]
+                        : [...current.slice(0, at + 1), entry, ...current.slice(at + 1)];
+                });
 
                 return;
             } finally {
+                setSending(false);
                 abort.current = null;
             }
 
             await send(user.content, onConversation, { files, model });
         },
-        [entries, send],
+        [slug, entries, loading, sending, approval, send],
     );
 
     const reset = useCallback(() => {
